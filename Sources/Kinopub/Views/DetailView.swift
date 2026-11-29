@@ -37,6 +37,16 @@ struct DetailView: View {
     /// Пользователь прокрутил так, что hero-логотип уже не виден — тогда
     /// рядом с кнопкой «Назад» показываем название.
     @State private var scrolledPastHero = false
+    /// Тайтл лежит в папке «Смотреть позже» аккаунта kino.pub.
+    @State private var inWatchLater = false
+    @State private var watchLaterBusy = false
+    /// Папки закладок аккаунта и те, в которых уже лежит тайтл.
+    @State private var bookmarkFolders: [APIClient.BookmarkFolder] = []
+    @State private var memberFolders: Set<Int> = []
+    @State private var folderBusy = false
+    @State private var showingNewFolder = false
+    @State private var newFolderName = ""
+    @State private var showingFolderPopover = false
 
     private let heroHeight: CGFloat = 470
     /// Высота строки заголовка окна, на которую корневой ZStack деталки
@@ -134,6 +144,7 @@ struct DetailView: View {
         .tint(tint)
         .animation(.easeInOut(duration: 0.9), value: tint)
         .task(id: item.id) { await load() }
+        .task(id: item.id) { await refreshFolders() }
         .task(id: colorSource) { await loadTint() }
         .task(id: info.trailerURL) { await autoPlayTrailer() }
         .onAppear {
@@ -410,9 +421,103 @@ struct DetailView: View {
                 )
             }
 
+            WatchLaterButton(
+                isOn: inWatchLater,
+                busy: watchLaterBusy,
+                tint: tint,
+                action: toggleWatchLater
+            )
+
+            folderMenu
+
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .alert("Новая папка", isPresented: $showingNewFolder) {
+            TextField("Название папки", text: $newFolderName)
+            Button("Создать") { createFolderAndAdd() }
+            Button("Отмена", role: .cancel) { newFolderName = "" }
+        } message: {
+            Text("Тайтл будет добавлен в новую папку закладок.")
+        }
+    }
+
+    /// Круглая кнопка «в папку» (как «Смотреть позже») + popover со списком папок.
+    private var folderMenu: some View {
+        Button {
+            showingFolderPopover.toggle()
+        } label: {
+            ZStack {
+                if folderBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                } else {
+                    Image(systemName: memberFolders.isEmpty ? "folder" : "folder.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+            }
+            .frame(width: 36, height: 36)
+            .foregroundColor(tint ?? .primary)
+            .overlay {
+                Circle().strokeBorder(tint ?? Color.primary.opacity(0.3), lineWidth: 1)
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(folderBusy)
+        .help("Добавить в папку…")
+        .popover(isPresented: $showingFolderPopover, arrowEdge: .bottom) {
+            folderPopoverContent
+        }
+    }
+
+    private var folderPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Папки")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+                .padding(.bottom, 2)
+
+            ForEach(bookmarkFolders) { folder in
+                let isMember = memberFolders.contains(folder.id)
+                Button {
+                    toggleMembership(folder)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isMember ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(isMember ? Color.primary : Color.secondary)
+                        Text(folder.title)
+                            .lineLimit(1)
+                        Spacer(minLength: 16)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !bookmarkFolders.isEmpty {
+                Divider().padding(.vertical, 2)
+            }
+
+            Button {
+                showingFolderPopover = false
+                newFolderName = ""
+                showingNewFolder = true
+            } label: {
+                Label("Новая папка…", systemImage: "plus")
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 6)
+        .frame(minWidth: 220)
     }
 
     @ViewBuilder
@@ -661,51 +766,134 @@ struct DetailView: View {
         ))
     }
 
+    // MARK: - Watch later / папки закладок
+
+    /// Подтягивает список папок и членство тайтла при открытии деталки.
+    private func refreshFolders() async {
+        bookmarkFolders = (try? await api.bookmarkFolders()) ?? []
+        memberFolders = (try? await api.foldersContaining(item: item.id)) ?? []
+        if let wl = bookmarkFolders.first(where: {
+            $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("Смотреть позже") == .orderedSame
+        }) {
+            inWatchLater = memberFolders.contains(wl.id)
+        }
+    }
+
+    /// Добавляет/убирает тайтл в папке «Смотреть позже» (kino.pub).
+    private func toggleWatchLater() {
+        guard !watchLaterBusy else { return }
+        watchLaterBusy = true
+        Task {
+            defer { watchLaterBusy = false }
+            do {
+                if inWatchLater {
+                    try await api.removeFromWatchLater(item: info.id)
+                } else {
+                    try await api.addToWatchLater(item: info.id)
+                }
+                await refreshFolders()
+            } catch {
+                // Тихо: закладка — второстепенное действие.
+            }
+        }
+    }
+
+    /// Включает/выключает тайтл в конкретной папке.
+    private func toggleMembership(_ folder: APIClient.BookmarkFolder) {
+        guard !folderBusy else { return }
+        folderBusy = true
+        Task {
+            defer { folderBusy = false }
+            do {
+                if memberFolders.contains(folder.id) {
+                    try await api.removeFromBookmarks(folder: folder.id, item: info.id)
+                } else {
+                    try await api.addToBookmarks(folder: folder.id, item: info.id)
+                }
+                await refreshFolders()
+            } catch {
+                // Тихо.
+            }
+        }
+    }
+
+    /// Создаёт новую папку и сразу кладёт в неё тайтл.
+    private func createFolderAndAdd() {
+        let title = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !folderBusy else { return }
+        folderBusy = true
+        Task {
+            defer { folderBusy = false }
+            if let folder = try? await api.createBookmarkFolder(title: title) {
+                try? await api.addToBookmarks(folder: folder.id, item: info.id)
+                await refreshFolders()
+            }
+            newFolderName = ""
+        }
+    }
+
     // MARK: - Playback
 
     private func playPrimary() {
         guard let url = primaryURL else { return }
         stopTrailer()
+        player.accent = tint
         player.beginLaunch(title: info.russianTitle, poster: artwork?.backdrop ?? info.widePoster)
-        let subtitle: String
-        let episodeTitle: String?
-        if info.isSeries, let episode = episodes.first {
-            subtitle = "S\(seasonNumber) · E\(episode.number)"
-            episodeTitle = episode.title
-        } else if let year = info.year {
-            subtitle = String(year)
-            episodeTitle = nil
+
+        if info.isSeries, let episode = episodes.first, let u = episode.files?.first?.bestURL {
+            player.open(makePlayRequest(episode: episode, seasonNum: seasonNumber, url: u))
         } else {
-            subtitle = ""
-            episodeTitle = nil
+            player.open(PlayRequest(
+                id: info.id,
+                title: info.russianTitle,
+                url: url,
+                logo: artwork?.logo,
+                subtitle: info.year != nil ? String(info.year!) : nil,
+                episodeTitle: nil
+            ))
         }
-        player.open(PlayRequest(
-            id: info.id,
+    }
+
+    /// Собирает PlayRequest для эпизода; в него кладётся весь список серий
+    /// по порядку — чтобы плеер сам переключал эпизоды до конца сериала.
+    private func makePlayRequest(episode: Season.Episode, seasonNum: Int, url: URL) -> PlayRequest {
+        PlayRequest(
+            id: episode.id,
             title: info.russianTitle,
             url: url,
             logo: artwork?.logo,
-            subtitle: subtitle,
-            episodeTitle: episodeTitle
-        ))
+            subtitle: "S\(seasonNum) · E\(episode.number)",
+            episodeTitle: episode.title,
+            itemID: info.id,
+            season: seasonNum,
+            video: episode.number,
+            series: seriesQueue
+        )
+    }
+
+    /// Все серии всех сезонов по порядку, с готовыми ссылками.
+    private var seriesQueue: [EpisodeLink] {
+        seasons.flatMap { season in
+            (season.episodes ?? []).compactMap { ep in
+                guard let u = ep.files?.first?.bestURL else { return nil }
+                return EpisodeLink(
+                    id: ep.id,
+                    number: ep.number,
+                    season: season.number,
+                    title: ep.title,
+                    url: u
+                )
+            }
+        }
     }
 
     private func playEpisode(_ episode: Season.Episode) {
         guard let url = episode.files?.first?.bestURL else { return }
         stopTrailer()
+        player.accent = tint
         player.beginLaunch(title: info.russianTitle, poster: artwork?.backdrop ?? info.widePoster)
-        player.open(
-            PlayRequest(
-                id: episode.id,
-                title: info.russianTitle,
-                url: url,
-                logo: artwork?.logo,
-                subtitle: "S\(seasonNumber) · E\(episode.number)",
-                episodeTitle: episode.title,
-                itemID: info.id,
-                season: seasonNumber,
-                video: episode.number
-            )
-        )
+        player.open(makePlayRequest(episode: episode, seasonNum: seasonNumber, url: url))
     }
 
     // MARK: - Loading

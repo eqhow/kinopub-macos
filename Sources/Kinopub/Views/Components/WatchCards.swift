@@ -14,45 +14,81 @@ enum ResumePlayback {
 
         Task {
             // В истории приходит облегчённая карточка — догружаем полную,
-            // чтобы найти ссылку на конкретную серию.
+            // чтобы найти ссылку на конкретную серию и собрать очередь серий.
             let full = (try? await api.item(id: entry.item.id)) ?? entry.item
-            guard let url = resolveURL(full: full, entry: entry) else {
+            guard let resolved = resolve(full: full, entry: entry) else {
                 player.cancelLaunch()
                 return
             }
             let logo = await MetadataService.shared.artwork(for: full)?.logo
-            var video: Int? = nil
-            var season: Int? = nil
-            if full.isSeries {
-                season = entry.media?.snumber
-                video = entry.media?.number
+            // Тот же акцент, что и на странице тайтла — из среднего цвета постера.
+            if let accentURL = full.widePoster ?? full.bestPoster,
+               let accent = await ArtworkPalette.shared.color(for: accentURL) {
+                player.accent = accent
+            } else {
+                player.accent = .appAccent
             }
+
             player.open(PlayRequest(
-                id: full.id,
+                // Для сериала id — это id конкретной серии, чтобы плеер
+                // нашёл её место в очереди и продолжил со следующей.
+                id: resolved.id,
                 title: full.russianTitle,
-                url: url,
+                url: resolved.url,
                 logo: logo,
                 subtitle: entry.episodeLabel,
-                episodeTitle: entry.media?.title,
+                episodeTitle: entry.media?.title ?? resolved.title,
                 startAt: Double(entry.time ?? 0),
                 itemID: full.id,
-                season: season,
-                video: video
+                season: resolved.season,
+                video: resolved.number,
+                series: full.isSeries ? seriesQueue(full) : []
             ))
         }
     }
 
-    private static func resolveURL(full: KinopubItem, entry: HistoryEntry) -> URL? {
+    private struct Resolved {
+        let id: Int
+        let url: URL
+        let season: Int?
+        let number: Int?
+        let title: String?
+    }
+
+    private static func resolve(full: KinopubItem, entry: HistoryEntry) -> Resolved? {
         if full.isSeries {
             let snumber = entry.media?.snumber ?? 0
             let number = entry.media?.number ?? 0
             if let season = full.seasons?.first(where: { $0.number == snumber }),
-               let episode = season.episodes?.first(where: { $0.number == number }) {
-                return episode.files?.first?.bestURL
+               let episode = season.episodes?.first(where: { $0.number == number }),
+               let url = episode.files?.first?.bestURL {
+                return Resolved(id: episode.id, url: url, season: snumber, number: number, title: episode.title)
             }
-            return full.seasons?.first?.episodes?.first?.files?.first?.bestURL
+            if let season = full.seasons?.first,
+               let episode = season.episodes?.first,
+               let url = episode.files?.first?.bestURL {
+                return Resolved(id: episode.id, url: url, season: season.number, number: episode.number, title: episode.title)
+            }
+            return nil
         }
-        return full.videos?.first?.files?.first?.bestURL
+        guard let url = full.videos?.first?.files?.first?.bestURL else { return nil }
+        return Resolved(id: full.id, url: url, season: nil, number: nil, title: nil)
+    }
+
+    /// Все серии всех сезонов по порядку — для автоперехода к следующей.
+    private static func seriesQueue(_ full: KinopubItem) -> [EpisodeLink] {
+        (full.seasons ?? []).flatMap { season in
+            (season.episodes ?? []).compactMap { ep in
+                guard let u = ep.files?.first?.bestURL else { return nil }
+                return EpisodeLink(
+                    id: ep.id,
+                    number: ep.number,
+                    season: season.number,
+                    title: ep.title,
+                    url: u
+                )
+            }
+        }
     }
 }
 

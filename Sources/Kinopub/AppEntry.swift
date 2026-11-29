@@ -39,6 +39,7 @@ struct KinopubApp: App {
 
         Settings {
             SettingsView()
+                .environmentObject(api)
         }
     }
 }

@@ -56,6 +56,41 @@ struct SecondaryButton: View {
     }
 }
 
+/// Круглая кнопка «Смотреть позже» — только обводка и иконка в тон
+/// страницы. Закладка уходит в папку «Смотреть позже» аккаунта kino.pub.
+struct WatchLaterButton: View {
+    let isOn: Bool
+    var busy: Bool = false
+    /// Акцентный цвет страницы. Если не задан — системный primary.
+    var tint: Color? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if busy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                } else {
+                    Image(systemName: isOn ? "clock.fill" : "clock")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+            }
+            .frame(width: 36, height: 36)
+            .foregroundColor(tint ?? .primary)
+            .overlay {
+                Circle().strokeBorder(tint ?? Color.primary.opacity(0.3), lineWidth: 1)
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .help(isOn ? "Убрать из «Смотреть позже»" : "Смотреть позже")
+        .animation(.easeInOut(duration: 0.15), value: isOn)
+    }
+}
+
 /// Единая круглая кнопка «Назад» / «Закрыть» (только визуал, без
 /// внешних отступов). Вызывающий добавляет `.padding()` по месту.
 struct CloseCircleButton: View {

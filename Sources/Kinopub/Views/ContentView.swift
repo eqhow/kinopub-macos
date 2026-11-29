@@ -8,7 +8,7 @@ enum Tab: String, CaseIterable, Identifiable {
     case anime = "Аниме"
     case cartoons = "Мультфильмы"
     case search = "Поиск"
-    case history = "История"
+    case history = "Библиотека"
 
     var id: String { rawValue }
 
@@ -21,7 +21,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .anime: return "sparkles"
         case .cartoons: return "theatermasks.fill"
         case .search: return "magnifyingglass"
-        case .history: return "clock.fill"
+        case .history: return "books.vertical.fill"
         }
     }
 }
@@ -91,6 +91,14 @@ struct ContentView: View {
 
     private func bootstrap() async {
         user = try? await api.user()
+
+        // Letterboxd: тихо подтягиваем новые фильмы в «Смотреть позже».
+        let letterboxdUser = UserDefaults.standard.string(forKey: "letterboxd.username") ?? ""
+        let autoSync = UserDefaults.standard.object(forKey: "letterboxd.autoSync") as? Bool ?? true
+        if autoSync, !letterboxdUser.isEmpty, !LetterboxdSyncService.shared.running {
+            Task { await LetterboxdSyncService.shared.sync(api: api, username: letterboxdUser) }
+        }
+
         let env = ProcessInfo.processInfo.environment
         if let q = env["KINOPUB_DBG_SEARCH"], !q.isEmpty {
             search.query = q
@@ -266,6 +274,7 @@ struct ContentView: View {
 
             if let request = player.request {
                 PlayerWindowView(request: request)
+                    .id(request.id)
                     .zIndex(20)
             }
         }

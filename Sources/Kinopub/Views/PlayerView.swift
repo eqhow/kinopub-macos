@@ -7,6 +7,8 @@ import SwiftUI
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
 
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.player = player
@@ -19,6 +21,7 @@ struct PlayerSurface: NSViewRepresentable {
         // окном, из-за чего пропадают наши оверлеи (название, эпизод, крестик).
         // Фуллскрин делаем через окно приложения — оверлеи остаются видимы.
         view.showsFullScreenToggleButton = false
+        context.coordinator.startTinting(view)
         return view
     }
 
@@ -28,6 +31,66 @@ struct PlayerSurface: NSViewRepresentable {
         }
         if view.appearance?.name != .darkAqua {
             view.appearance = NSAppearance(named: .darkAqua)
+        }
+        context.coordinator.startTinting(view)
+    }
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) {
+        coordinator.stopTinting()
+    }
+
+    /// AVKit красит ползунок громкости системным синим, игнорируя
+    /// `controlAccentColor`. Достаём внутренний `NSSlider` и красим его
+    /// заливку в основной цвет приложения (#292F37).
+    final class Coordinator {
+        private var timer: Timer?
+        private let graphite = NSColor(
+            srgbRed: 0x29 / 255.0, green: 0x2F / 255.0, blue: 0x37 / 255.0, alpha: 1.0
+        )
+
+        func startTinting(_ view: AVPlayerView) {
+            guard timer == nil else { return }
+            let timer = Timer(timeInterval: 0.4, repeats: true) { [weak view, graphite] _ in
+                guard let view else { return }
+                Self.tintVolume(in: view, color: graphite)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+            // Сразу один проход — контролы могут уже быть построены.
+            Self.tintVolume(in: view, color: graphite)
+        }
+
+        func stopTinting() {
+            timer?.invalidate()
+            timer = nil
+        }
+
+        private static func tintVolume(in view: AVPlayerView, color: NSColor) {
+            for slider in sliders(under: "Volume", in: view) {
+                if slider.trackFillColor != color {
+                    slider.trackFillColor = color
+                }
+            }
+        }
+
+        private static func sliders(under name: String, in view: NSView) -> [NSSlider] {
+            var result: [NSSlider] = []
+            for sub in view.subviews {
+                if let slider = sub as? NSSlider, hasAncestor(sub, named: name) {
+                    result.append(slider)
+                }
+                result.append(contentsOf: sliders(under: name, in: sub))
+            }
+            return result
+        }
+
+        private static func hasAncestor(_ view: NSView, named name: String) -> Bool {
+            var parent = view.superview
+            while let current = parent {
+                if String(describing: type(of: current)).contains(name) { return true }
+                parent = current.superview
+            }
+            return false
         }
     }
 }
@@ -49,6 +112,22 @@ struct PlayerWindowView: View {
     /// Постер, захваченный при открытии (координатор потом его обнулит).
     @State private var poster: URL?
     @State private var monitorTask: Task<Void, Never>?
+    /// Для автоперехода: подменяем подпись серии при переключении на следующий эпизод.
+    @State private var currentSubtitle: String?
+    @State private var currentEpisodeTitle: String?
+    /// Текущий эпизод в очереди `request.series` (для последовательного перехода).
+    @State private var currentIndex = -1
+    /// Текущие параметры для markWatch (меняются при переходе на следующую серию).
+    @State private var currentSeason: Int?
+    @State private var currentVideo: Int?
+    @State private var currentItemID: Int?
+
+    /// Полноэкранная заставка с постером — только при первоначальном запуске,
+    /// до первого старта картинки. Дальше (перемотка/буферизация) хватает спа…
+    /// спиннера поверх кадра.
+    private var showLaunchCurtain: Bool { loading && !playbackStarted }
+    /// Фиксированный акцент приложения (#292F37) — как на главной в пунктах меню.
+    private var accent: Color { .appAccent }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -56,12 +135,21 @@ struct PlayerWindowView: View {
 
             PlayerSurface(player: player)
                 .ignoresSafeArea()
-                .opacity(loading ? 0 : 1)
+                .opacity(showLaunchCurtain ? 0 : 1)
 
-            if loading {
+            if showLaunchCurtain {
                 LaunchCurtain(poster: poster)
                     .transition(.opacity)
                     .zIndex(5)
+            } else if loading {
+                // Буферизация посреди просмотра — только спиннер поверх кадра.
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(accent)
+                    .frame(width: 56, height: 56)
+                    .background(.black.opacity(0.35), in: Circle())
+                    .zIndex(5)
+                    .allowsHitTesting(false)
             }
 
             // Логотип по центру, чуть ниже верхней кромки + подпись серии.
@@ -78,6 +166,11 @@ struct PlayerWindowView: View {
         .animation(.easeInOut(duration: 0.45), value: loading)
         .onAppear {
             if poster == nil { poster = coordinator.preparingPoster }
+            // Инициализируем очередь серий и текущие параметры для перехода.
+            currentIndex = request.series.firstIndex(where: { $0.id == request.id }) ?? -1
+            currentSeason = request.season
+            currentVideo = request.video
+            currentItemID = request.itemID
             beginPlayback()
             revealChrome()
             startMarkTimer()
@@ -102,12 +195,26 @@ struct PlayerWindowView: View {
         .onExitCommand {
             close()
         }
+        // Видео дошло до конца — переходим на следующую серию или закрываем.
+        // Это надёжнее, чем следить за «застрявшим» временем: AVKit в конце
+        // сам переводит статус в .paused, и опрос такое событие пропускал.
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+            if let item = note.object as? AVPlayerItem, item === player.currentItem {
+                handleEnd()
+            }
+        }
         // Плеер реально пошёл — убираем заставку. Пока буферизуется —
         // возвращаем, чтобы вместо кривого спиннера AVKit был ровный наш.
         .onReceive(player.publisher(for: \.timeControlStatus)) { status in
             switch status {
             case .playing:
-                startRevealMonitor()
+                // После первого успешного старта доверяем статусу напрямую:
+                // любая повторная буферизация (перемотка) просто гасит заставку.
+                if playbackStarted {
+                    loading = false
+                } else {
+                    startRevealMonitor()
+                }
             case .waitingToPlayAtSpecifiedRate:
                 loading = true
             case .paused:
@@ -123,7 +230,8 @@ struct PlayerWindowView: View {
     /// спиннер) — поэтому ждём фактического продвижения текущей позиции.
     private func startRevealMonitor() {
         guard monitorTask == nil, loading else { return }
-        monitorTask = Task { @MainActor in
+        monitorTask = Task { @MainActor [self] in
+            defer { self.monitorTask = nil }
             var baseline = player.currentTime().seconds
             var ticks = 0
             while !Task.isCancelled {
@@ -222,9 +330,9 @@ struct PlayerWindowView: View {
     /// «S1 · E8» + название серии, если есть.
     private var metaText: String? {
         var parts: [String] = []
-        if let subtitle = request.subtitle, !subtitle.isEmpty { parts.append(subtitle) }
-        if let episodeTitle = request.episodeTitle, !episodeTitle.isEmpty {
-            parts.append(episodeTitle)
+        if let sub = currentSubtitle ?? request.subtitle, !sub.isEmpty { parts.append(sub) }
+        if let ep = currentEpisodeTitle ?? request.episodeTitle, !ep.isEmpty {
+            parts.append(ep)
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -294,9 +402,9 @@ struct PlayerWindowView: View {
     private func sendMark() {
         let time = Int(player.currentTime().seconds)
         guard time > 0 else { return }
-        let id = request.itemID ?? request.id
-        let video = request.video
-        let season = request.season
+        let id = currentItemID ?? request.itemID ?? request.id
+        let video = currentVideo
+        let season = currentSeason
         Task {
             try? await api.markWatch(id: id, time: time, video: video, season: season)
         }
@@ -306,11 +414,35 @@ struct PlayerWindowView: View {
     private func sendFinalMark() {
         let time = Int(player.currentTime().seconds)
         guard time > 0 else { return }
-        let id = request.itemID ?? request.id
-        let video = request.video
-        let season = request.season
+        let id = currentItemID ?? request.itemID ?? request.id
+        let video = currentVideo
+        let season = currentSeason
         Task {
             try? await api.markWatch(id: id, time: time, video: video, season: season)
+        }
+    }
+
+    // MARK: - End-of-playback auto-advance
+
+    /// Видео закончилось: если есть следующая серия — бесшовно переключаемся,
+    /// иначе закрываем плеер (возврат туда, откуда открыли).
+    private func handleEnd() {
+        sendFinalMark()
+
+        let queue = request.series
+        if currentIndex >= 0, currentIndex + 1 < queue.count {
+            currentIndex += 1
+            let next = queue[currentIndex]
+            currentSubtitle = "S\(next.season) · E\(next.number)"
+            currentEpisodeTitle = next.title
+            currentSeason = next.season
+            currentVideo = next.number
+
+            loading = false
+            player.replaceCurrentItem(with: AVPlayerItem(url: next.url))
+            player.play()
+        } else {
+            close()
         }
     }
 }

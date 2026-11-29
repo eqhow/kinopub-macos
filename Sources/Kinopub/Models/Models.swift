@@ -331,6 +331,15 @@ struct DeviceCodeData: Codable {
 
 // MARK: - Player
 
+/// Серия сериала, готовая к воспроизведению — для авто-перехода по порядку.
+struct EpisodeLink: Codable, Hashable {
+    let id: Int
+    let number: Int
+    let season: Int
+    let title: String?
+    let url: URL
+}
+
 struct PlayRequest: Codable, Hashable, Identifiable {
     let id: Int
     let title: String
@@ -349,6 +358,8 @@ struct PlayRequest: Codable, Hashable, Identifiable {
     var season: Int? = nil
     /// Номер видео/серии (для marktime на сериях).
     var video: Int? = nil
+    /// Все серии сериала по порядку (с URL) — для последовательного автоперехода.
+    var series: [EpisodeLink] = []
 }
 
 // MARK: - Navigation

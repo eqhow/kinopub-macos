@@ -10,6 +10,9 @@ final class PlayerCoordinator: ObservableObject {
     @Published var preparingTitle: String?
     /// Постер для фона на время подготовки.
     @Published var preparingPoster: URL?
+    /// Основной акцент текущего тайтла (тот же, что в меню/деталке) —
+    /// им подкрашиваются элементы плеера.
+    @Published var accent: Color = .white
 
     /// Момент старта заставки — чтобы удержать её минимальное время.
     private var launchStartedAt: Date?
